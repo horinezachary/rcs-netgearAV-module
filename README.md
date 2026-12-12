@@ -17,6 +17,7 @@ too (see [Engage](#netgear-engage)).
 - **Discover**: switches on the unit's network, found by Netgear's discovery protocol (NSDP) or by a
   scan of the unit's subnets for the API port. Press a switch's key, or Add, to watch it.
 - **Setup**: switches by address, the Allow changes switch, and in the web view the logins.
+- **Rack lights** (controller 0.27.0 or later): each switch lights its rack units in its health colour.
 
 On a taller touchscreen (1920×1080) the Switches cards take the full height: each adds the switch's
 front panel in miniature (coloured by VLAN, with link dots), a traffic chart with a scale, the PoE
