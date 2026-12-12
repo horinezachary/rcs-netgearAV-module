@@ -27,7 +27,7 @@
 import { randomBytes } from 'node:crypto';
 import { chmod, mkdir, readFile, rename, rm, writeFile } from 'node:fs/promises';
 import path from 'node:path';
-import { defineModule, type Ctx, type KeySetParams } from '@rcs/module-sdk';
+import { defineModule, type Ctx, type KeySetParams, type RackObject, type RackStatus } from '@rcs/module-sdk';
 import { SwitchClient, type Login } from './client.js';
 import { nsdpSearch, scan, type Found } from './discovery.js';
 import { emptySwitch, frontPanel, type Port, type SwitchView } from './model.js';
@@ -120,6 +120,11 @@ interface Runtime {
   /** Switches the module changed since it last saved their running config. Memory only. */
   unsaved: Set<string>;
   drawTimer: NodeJS.Timeout | null;
+  /** Switches read at least once, or tried and failed: only these go to the rack lights. */
+  read: Set<string>;
+  /** The rack objects last sent, as JSON ('[]' at start: the controller clears them when the module stops), and whether a refused send has been logged. */
+  rackSent: string;
+  rackWarned: boolean;
 }
 let rt: Runtime | null = null;
 
@@ -234,8 +239,9 @@ function sync(ctx: C, force: string[] = []): void {
     if (rt.clients.has(e.id)) continue;
     const client = new SwitchClient({ host: e.address, port: e.port, fingerprint: e.fingerprint, login: loginFor(e.id) });
     rt.clients.set(e.id, client);
-    client.on('status', () => {
+    client.on('status', (connection) => {
       if (rt?.clients.get(e.id) !== client) return;
+      if (connection !== 'connecting') rt.read.add(e.id); // the first read is done, or failed
       soon(ctx);
     });
     client.on('change', () => {
@@ -255,6 +261,7 @@ function sync(ctx: C, force: string[] = []): void {
     client.start();
   }
   quiet(reportStatus(ctx));
+  quiet(reportRack(ctx));
 }
 
 async function reportStatus(ctx: C): Promise<void> {
@@ -263,6 +270,55 @@ async function reportStatus(ctx: C): Promise<void> {
   const up = list.filter((s) => isReady(s.id)).length;
   if (up === list.length) return ctx.status('connected', up === 1 ? '' : `${up} switches`);
   return ctx.status(up ? 'connecting' : 'disconnected', `${up} of ${list.length} switches connected`);
+}
+
+// ---- rack lights --------------------------------------------------------------------------------
+
+/** One switch as the rack lights see it. */
+export interface RackSwitch {
+  id: string;
+  name: string;
+  ready: boolean;
+  view: SwitchView;
+}
+
+/**
+ * The switches as rack objects for the unit's LED tape. The status follows the attention list on the
+ * Overview cards (ui/index.html): not answering (any failed read, a refused login, a changed
+ * certificate) or a PoE fault is critical; PoE near its budget or a temperature that is not normal is a
+ * warning. Left out: Not saved, and ports shut down, which are often unused ports turned off on purpose and would
+ * keep the rack amber for good. The id
+ * is the switch's id in config, so the operator's placement survives restarts. No units: the operator
+ * sizes them.
+ */
+export function rackObjects(list: RackSwitch[]): RackObject[] {
+  return list.slice(0, 64).map((s) => ({ id: s.id.slice(0, 64), label: short(s.name, 40), status: rackStatus(s) }));
+}
+
+function rackStatus({ ready, view: { info, ports } }: RackSwitch): RackStatus {
+  if (!ready || ports.some((p) => p.poe && /Fault|Overload/.test(p.poe.status))) return 'critical';
+  if (info?.poeBudget && info.poeDraw !== null && info.poeDraw / info.poeBudget > 0.9) return 'warning';
+  if (info?.tempState && !/normal|ok|good/i.test(info.tempState)) return 'warning';
+  return 'good';
+}
+
+/** Sends the rack objects when they change, once each switch has been read or has failed to answer. */
+async function reportRack(ctx: C): Promise<void> {
+  const r = rt;
+  if (!r) return;
+  const list = rackObjects(cfg(ctx).switches.filter((e) => r.read.has(e.id)).map((e) => ({ id: e.id, name: nameOf(e), ready: isReady(e.id), view: viewOf(e.id) })));
+  const json = JSON.stringify(list);
+  if (json === r.rackSent) return;
+  r.rackSent = json;
+  try {
+    // A unit runs modules with its own controller's SDK, and one before 0.27.0 has no ctx.rack.
+    await ctx.rack?.set(list);
+    r.rackWarned = false;
+  } catch (e) {
+    if (r.rackWarned) return; // once, until a send works again
+    r.rackWarned = true;
+    await ctx.log('warning', `The rack lights refused the switch list: ${(e as Error).message}`);
+  }
 }
 
 // ---- drawing -----------------------------------------------------------------------------------
@@ -427,6 +483,7 @@ function soon(ctx: C): void {
     if (!rt) return;
     rt.drawTimer = null;
     quiet(reportStatus(ctx));
+    quiet(reportRack(ctx));
     quiet(draw(ctx));
   }, 150);
 }
@@ -731,7 +788,7 @@ export default defineModule<State, Config>({
 
   async start(ctx) {
     if (rt) for (const c of rt.clients.values()) c.stop();
-    const r: Runtime = (rt = { clients: new Map(), view: 'overview', pending: new Map(), vlanPage: 0, creds: { perSwitch: {} }, found: [], searching: '', unsaved: new Set(), drawTimer: null });
+    const r: Runtime = (rt = { clients: new Map(), view: 'overview', pending: new Map(), vlanPage: 0, creds: { perSwitch: {} }, found: [], searching: '', unsaved: new Set(), drawTimer: null, read: new Set(), rackSent: '[]', rackWarned: false });
     const saved = await loadCreds(ctx);
     if (!r.creds.shared && !Object.keys(r.creds.perSwitch).length) r.creds = saved; // unless a login came in meanwhile
     await ctx.state.init({ sw: '', selPort: 1 });

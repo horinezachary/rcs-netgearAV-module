@@ -5,9 +5,9 @@ import { startTestModule, type TestModule } from '@rcs/module-sdk/testing';
 import { afterEach, describe, expect, it } from 'vitest';
 import { SwitchClient } from '../src/client.js';
 import { nsdpRequest, nsdpSearch, parseNsdp, scan, subnetHosts } from '../src/discovery.js';
-import mod, { KEY, type Config, type State } from '../src/index.js';
+import mod, { KEY, rackObjects, type Config, type RackSwitch, type State } from '../src/index.js';
 import { MockSwitch, type MockOptions } from '../src/mock.js';
-import { frontPanel, parsePorts, portNumber, speedOf, unwrap } from '../src/model.js';
+import { emptySwitch, frontPanel, parsePorts, portNumber, speedOf, unwrap, type Port, type SwitchInfo } from '../src/model.js';
 
 let mocks: MockSwitch[] = [];
 let sim: TestModule<State, Config> | null = null;
@@ -92,6 +92,32 @@ describe('model', () => {
     expect(ports).toHaveLength(2);
     expect(ports[0]).toMatchObject({ idx: 1, name: 'Camera', up: true, speed: 1000, pvid: 20, vlans: [10, 20], rx: 12.5, poe: { enabled: true, status: 'Delivering', watts: 6.4 }, neighbor: 'cam-1' });
     expect(ports[1]).toMatchObject({ idx: 2, up: false, speed: 0, pvid: 20, poe: null });
+  });
+});
+
+describe('rack lights', () => {
+  const info: SwitchInfo = { name: 'SW-FOH', model: '', serial: '', mac: '', firmware: '', uptime: '', cpu: '', memory: '', temp: 46, tempState: 'Normal', fan: 'Operational', poeBudget: 100, poeDraw: 50 };
+  const port = (o: Partial<Port> = {}): Port => ({ idx: 1, name: '', up: true, enabled: true, speed: 1000, pvid: 1, vlans: [1], rx: 0, tx: 0, poe: null, neighbor: '', neighborPort: '', sfp: false, ...o });
+  const sw = (o: { ready?: boolean; info?: Partial<SwitchInfo>; ports?: Port[] } = {}): RackSwitch => ({ id: 'a1b2c3d4', name: 'SW-FOH', ready: o.ready ?? true, view: { ...emptySwitch(), info: { ...info, ...o.info }, ports: o.ports ?? [port()] } });
+  const status = (s: RackSwitch) => rackObjects([s])[0]!.status;
+
+  it('follows the attention list: offline or a PoE fault is critical, the rest a warning', () => {
+    expect(rackObjects([sw()])).toEqual([{ id: 'a1b2c3d4', label: 'SW-FOH', status: 'good' }]);
+    expect(status(sw({ ready: false }))).toBe('critical');
+    expect(status(sw({ ports: [port({ poe: { enabled: true, status: 'Overload', watts: 0 } })] }))).toBe('critical');
+    // A port shut down on purpose is not a fault on the rack.
+    expect(status(sw({ ports: [port(), port({ idx: 2, enabled: false })] }))).toBe('good');
+    expect(status(sw({ info: { poeDraw: 95 } }))).toBe('warning');
+    expect(status(sw({ info: { tempState: 'Warning' } }))).toBe('warning');
+    expect(status(sw({ info: { tempState: '', poeBudget: null, poeDraw: null } }))).toBe('good'); // not reported
+  });
+
+  it('clamps ids and labels, caps the list and leaves the size to the operator', () => {
+    const out = rackObjects(Array.from({ length: 70 }, (_, i) => ({ ...sw(), id: String(i).padEnd(70, 'x'), name: 'N'.repeat(50) })));
+    expect(out).toHaveLength(64);
+    expect(out[0]!.id).toHaveLength(64);
+    expect(out[0]!.label).toHaveLength(40);
+    expect(out.some((o) => 'units' in o)).toBe(false);
   });
 });
 
@@ -225,6 +251,25 @@ describe('module', () => {
       await sim!.close();
       sim = null;
     }
+    expect(writes(a.mock)).toEqual([]);
+    expect(writes(b.mock)).toEqual([]);
+  });
+
+  it('puts each switch on the rack lights once it has been read, by its id in config', async () => {
+    const a = await startMock();
+    const b = await startMock({ name: 'SW-Stage', password: 'other' });
+    await startModule([a.port, b.port], { login: false });
+    // No login yet: both fail their first read, before which they are not sent at all.
+    await until(() => sim!.rack.length === 2, 5000, 'for the rack objects');
+    expect(sim!.rack.map((o) => o.status)).toEqual(['critical', 'critical']);
+    await sim!.sendUi({ type: 'credentials', which: 'shared', username: 'admin', password: 'pw' });
+    await until(() => sim!.rack[0]?.status === 'good', 6000, 'for the first switch');
+    expect(sim!.rack).toEqual([
+      { id: '00000001', label: 'SW-FOH', status: 'good' }, // port 14 is shut down, which is not a fault
+      { id: '00000002', label: '127.0.0.1', status: 'critical' } // refuses the shared login
+    ]);
+    await sim!.sendUi({ type: 'remove', id: '00000002' });
+    await until(() => sim!.rack.length === 1, 2000, 'for the removed switch to go');
     expect(writes(a.mock)).toEqual([]);
     expect(writes(b.mock)).toEqual([]);
   });
